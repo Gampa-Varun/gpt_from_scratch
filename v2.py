@@ -14,9 +14,9 @@ max_iters = 5000
 eval_interval = 500
 learning_rate = 3e-4
 eval_iters = 200
-n_embd = 384
-n_layer = 6
-n_head = 6
+n_embd = 256 
+n_layer = 2
+n_head = 4
 dropout = 0.2
 
 
@@ -96,6 +96,64 @@ class LayerNorm(nn.Module):
         return x
 
 
+class HeadNonLinear(nn.Module):
+    def __init__(self, head_size):
+        super().__init__()
+
+        self.key = nn.Linear(n_embd, head_size, bias=False)
+        self.query = nn.Linear(n_embd, head_size, bias=False)
+        self.value = nn.Linear(n_embd, head_size, bias=False)
+
+        self.head_size = head_size
+        self.dropout = nn.Dropout(dropout)
+
+        # Learnable polynomial coefficients
+        self.b = nn.Parameter(torch.zeros(head_size))
+        self.c = nn.Parameter(torch.zeros(head_size))
+        self.d = nn.Parameter(torch.zeros(head_size))
+
+        self.register_buffer(
+            'tril',
+            torch.tril(torch.ones(block_size, block_size))
+        )
+
+    def forward(self, x):
+        B, T, C = x.shape
+
+        key = self.key(x)      # (B, T, D)
+        query = self.query(x)  # (B, T, D)
+        value = self.value(x)  # (B, T, D)
+
+        # Polynomial features
+        #q2 = query.square()
+        q2 = F.layer_norm(query.square(), (self.head_size,))
+        #k2 = key.square()
+        k2 = F.layer_norm(key.square(), (self.head_size,))
+
+        query_poly = torch.cat([
+            query,
+            q2
+        ], dim=-1)             # (B, T, 2D)
+
+        key_poly = torch.cat([
+            key + self.c * k2,
+            self.b * key + self.d * k2
+        ], dim=-1)             # (B, T, 2D)
+
+        # Polynomial attention scores
+        weights = (
+            query_poly @ key_poly.transpose(-2, -1)
+        ) * self.head_size**-0.5
+
+        weights = weights.masked_fill(
+            self.tril[:T, :T] == 0, float('-inf')
+        )
+
+        weights = F.softmax(weights, dim=-1)
+        weights = self.dropout(weights)
+
+        return weights @ value
+
 
 class Head(nn.Module):
     def __init__(self,head_size):
@@ -129,7 +187,7 @@ class MultiHeadAttention(nn.Module):
     def __init__(self,head_size,num_heads):
         super().__init__()
 
-        self.heads  = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
+        self.heads  = nn.ModuleList([HeadNonLinear(head_size) for _ in range(num_heads)])
         self.proj = nn.Linear(n_embd,n_embd)
 
         self.dropout = nn.Dropout(dropout)
@@ -254,4 +312,20 @@ for iter in range(max_iters):
   optimizer.step()
 
 
-print(decode(m.generate( torch.zeros((1,1),dtype=torch.long,device=device),max_new_tokens=1000)[0].tolist()))
+@torch.no_grad()
+def inspect_coefficients(model):
+    for i, block in enumerate(model.blocks):
+        print(f"\nLayer {i + 1}")
+
+        for j, head in enumerate(block.sa.heads):
+            if isinstance(head, HeadNonLinear):
+                print(
+                    f"Head {j + 1}: "
+                    f"b={head.b.abs().mean().item():.5f}, "
+                    f"c={head.c.abs().mean().item():.5f}, "
+                    f"d={head.d.abs().mean().item():.5f}"
+                )
+
+inspect_coefficients(m)
+
+# print(decode(m.generate( torch.zeros((1,1),dtype=torch.long,device=device),max_new_tokens=1000)[0].tolist()))
